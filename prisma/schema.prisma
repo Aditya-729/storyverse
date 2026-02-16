@@ -1,0 +1,497 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id                String            @id @default(uuid())
+  email             String            @unique
+  name              String?
+  supabaseId        String?           @unique // Supabase Auth user ID
+  createdAt         DateTime          @default(now())
+  stories           Story[]
+  usageQuota         UsageQuota?
+  usageEvents       UsageEvent[]
+  webhooks          Webhook[]
+  storyShares       StoryShare[]
+  workspaceMembers  WorkspaceMember[]
+  ownedWorkspaces   Workspace[]       @relation("WorkspaceOwner")
+  auditLogs         AuditLog[]
+}
+
+model Story {
+  id                String            @id @default(uuid())
+  userId            String
+  user              User              @relation(fields: [userId], references: [id])
+  workspaceId       String
+  workspace         Workspace         @relation(fields: [workspaceId], references: [id])
+  topic             String
+  title             String?          @db.Text
+  fullStoryText     String?           @db.Text
+  status            StoryStatus      @default(QUEUED)
+  finalVideoUrl     String?
+  workflowVersion   String            @default("1.0.0")
+  moderationStatus  ModerationStatus? @default(PENDING)
+  moderationResult  String?           @db.Text
+  promptHash        String?           // For reproducibility
+  llmProvider       String?           // Provider used for story generation
+  llmModel          String?           // Model used
+  imageProvider     String?           // Provider used for images
+  ttsProvider       String?           // Provider used for TTS
+  adapterVersions   Json?             // Version info for all adapters
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+  scenes            Scene[]
+  assets            Asset[]
+  workflowJobs      WorkflowJob[]
+  shares            StoryShare[]
+  usageEvents       UsageEvent[]
+  auditLogs         AuditLog[]
+  review            StoryReview?
+}
+
+enum StoryStatus {
+  QUEUED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+enum ModerationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model Scene {
+  id              String      @id @default(uuid())
+  storyId         String
+  story           Story       @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  order           Int
+  narration       String?     @db.Text
+  visualPrompt    String?     @db.Text
+  durationSeconds Int         @default(5)
+  status          SceneStatus @default(PENDING)
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  assets          Asset[]
+  workflowSteps   WorkflowStep[]
+
+  @@unique([storyId, order])
+  @@index([storyId])
+}
+
+enum SceneStatus {
+  PENDING
+  IMAGE_DONE
+  AUDIO_DONE
+  VIDEO_DONE
+  FAILED
+}
+
+model Asset {
+  id          String     @id @default(uuid())
+  sceneId     String?
+  scene       Scene?     @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+  storyId     String
+  story       Story      @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  type        AssetType
+  storagePath String
+  publicUrl   String?
+  indexId     String?    // Multimodal index ID
+  isArchived  Boolean    @default(false) // For regeneration - old assets are archived
+  createdAt   DateTime   @default(now())
+  
+  // Asset Lineage relations
+  parentLineage  AssetLineage[] @relation("ParentAsset")
+  derivedLineage AssetLineage[] @relation("ChildAsset")
+
+  @@index([storyId])
+  @@index([sceneId])
+  @@index([type])
+  @@index([indexId])
+}
+
+enum AssetType {
+  IMAGE
+  AUDIO
+  SCENE_VIDEO
+  FINAL_VIDEO
+}
+
+model WorkflowJob {
+  id              String           @id @default(uuid())
+  storyId         String           @unique
+  story           Story            @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  status          WorkflowJobStatus @default(PENDING)
+  currentStep     String?
+  workflowVersion String           @default("1.0.0")
+  traceId         String           @default(uuid()) // For observability
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  steps           WorkflowStep[]
+}
+
+enum WorkflowJobStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+}
+
+model WorkflowStep {
+  id            String           @id @default(uuid())
+  workflowJobId String
+  workflowJob   WorkflowJob      @relation(fields: [workflowJobId], references: [id], onDelete: Cascade)
+  sceneId       String?
+  scene         Scene?           @relation(fields: [sceneId], references: [id], onDelete: Cascade)
+  stepType      WorkflowStepType
+  status        WorkflowStepStatus @default(PENDING)
+  attempts      Int              @default(0)
+  lastError     String?          @db.Text
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@unique([workflowJobId, sceneId, stepType])
+  @@index([workflowJobId])
+  @@index([status])
+}
+
+enum WorkflowStepType {
+  GENERATE_STORY
+  WAIT_FOR_STORY_REVIEW
+  WAIT_FOR_ASSET_APPROVAL
+  GENERATE_IMAGE
+  GENERATE_AUDIO
+  GENERATE_SCENE_VIDEO
+  MERGE_FINAL_VIDEO
+}
+
+enum WorkflowStepStatus {
+  PENDING
+  RUNNING
+  DONE
+  FAILED
+  DIRTY // Marked for regeneration after edit
+  WAITING_APPROVAL // Blocked waiting for human approval
+  REJECTED // Rejected by approver
+}
+
+// Public sharing
+model StoryShare {
+  id        String   @id @default(uuid())
+  storyId   String
+  story     Story    @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  token     String   @unique
+  expiresAt DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([token])
+  @@index([storyId])
+}
+
+// Usage quotas
+model UsageQuota {
+  id                   String   @id @default(uuid())
+  userId               String   @unique
+  user                 User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  storiesCreated       Int      @default(0)
+  scenesGenerated     Int      @default(0)
+  audioSecondsGenerated Int    @default(0)
+  quotaLimit           Json    @default("{\"stories\": 10, \"scenes\": 50, \"audioSeconds\": 300}") // Flexible JSON quota
+  lastResetAt          DateTime @default(now())
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+// Usage tracking
+model UsageEvent {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  storyId   String
+  story     Story    @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  sceneId   String?
+  stepType  String
+  inputSize Int?    // Bytes or tokens
+  outputSize Int?   // Bytes or tokens
+  cost      Float?   // Estimated cost in USD
+  metadata  Json?    // Additional tracking data
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([storyId])
+  @@index([createdAt])
+}
+
+// Webhooks
+model Webhook {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  url       String
+  event     String   // story.completed, story.failed
+  secret    String?  // For webhook signature verification
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@index([event])
+}
+
+// Workspaces & Collaboration
+model Workspace {
+  id          String            @id @default(uuid())
+  name        String
+  ownerId     String
+  owner       User              @relation("WorkspaceOwner", fields: [ownerId], references: [id])
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+  members     WorkspaceMember[]
+  stories     Story[]
+  usageQuota  WorkspaceQuota?
+  usageEvents WorkspaceUsageEvent[]
+  promptTemplates PromptTemplate[]
+  costOptimizations CostOptimizationSuggestion[]
+  exportJobs  ExportJob[]
+  apiKeys     WorkspaceApiKey[]
+  securitySettings WorkspaceSecuritySettings?
+  auditLogs   AuditLog[]
+
+  @@index([ownerId])
+}
+
+model WorkspaceMember {
+  id          String     @id @default(uuid())
+  workspaceId String
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role        WorkspaceRole @default(VIEWER)
+  createdAt   DateTime   @default(now())
+
+  @@unique([workspaceId, userId])
+  @@index([workspaceId])
+  @@index([userId])
+}
+
+enum WorkspaceRole {
+  OWNER
+  EDITOR
+  VIEWER
+}
+
+// Workspace-level quotas
+model WorkspaceQuota {
+  id                   String   @id @default(uuid())
+  workspaceId          String   @unique
+  workspace            Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  storiesCreated       Int      @default(0)
+  scenesGenerated     Int      @default(0)
+  audioSecondsGenerated Int    @default(0)
+  quotaLimit           Json    @default("{\"stories\": 100, \"scenes\": 500, \"audioSeconds\": 3000}")
+  lastResetAt          DateTime @default(now())
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+}
+
+model WorkspaceUsageEvent {
+  id          String     @id @default(uuid())
+  workspaceId String
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId      String
+  storyId     String
+  sceneId     String?
+  stepType    String
+  inputSize   Int?
+  outputSize  Int?
+  cost        Float?
+  metadata    Json?
+  createdAt   DateTime   @default(now())
+
+  @@index([workspaceId])
+  @@index([createdAt])
+}
+
+// Asset Lineage
+model AssetLineage {
+  id             String   @id @default(uuid())
+  parentAssetId  String
+  parentAsset    Asset    @relation("ParentAsset", fields: [parentAssetId], references: [id], onDelete: Cascade)
+  derivedAssetId String
+  derivedAsset   Asset    @relation("ChildAsset", fields: [derivedAssetId], references: [id], onDelete: Cascade)
+  reason         LineageReason
+  createdAt      DateTime @default(now())
+
+  @@unique([parentAssetId, derivedAssetId])
+  @@index([parentAssetId])
+  @@index([derivedAssetId])
+}
+
+enum LineageReason {
+  REGENERATED
+  EDITED
+  MERGED
+  RERUN
+}
+
+// Audit Log
+model AuditLog {
+  id          String   @id @default(uuid())
+  actorUserId String
+  actor       User     @relation(fields: [actorUserId], references: [id])
+  workspaceId String?
+  workspace   Workspace? @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  storyId     String?
+  story       Story?    @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  action      String
+  metadata    Json?
+  createdAt   DateTime @default(now())
+
+  @@index([actorUserId])
+  @@index([workspaceId])
+  @@index([storyId])
+  @@index([createdAt])
+}
+
+// Story Quality Review
+model StoryReview {
+  id                String   @id @default(uuid())
+  storyId           String   @unique
+  story             Story    @relation(fields: [storyId], references: [id], onDelete: Cascade)
+  coherenceScore    Float
+  pacingScore       Float
+  characterScore    Float
+  continuityScore   Float
+  narrationScore    Float
+  overallScore      Float
+  feedback          String   @db.Text
+  suggestedEdits    Json     // Array of { sceneId, suggestion, reason }
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+}
+
+// Prompt Templates
+model PromptTemplate {
+  id          String   @id @default(uuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  description String?  @db.Text
+  basePrompt  String   @db.Text
+  variables   Json     // Schema for template variables
+  tags        String[]
+  version     Int      @default(1)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  createdBy   String
+
+  @@index([workspaceId])
+  @@index([tags])
+}
+
+// Cost Optimization Suggestions
+model CostOptimizationSuggestion {
+  id          String   @id @default(uuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  storyId     String?
+  type        String   // "provider_switch", "prompt_optimization", "regeneration_reduction"
+  title       String
+  description String   @db.Text
+  estimatedSavings Float?
+  metadata    Json?
+  isApplied   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([workspaceId])
+  @@index([storyId])
+  @@index([isApplied])
+}
+
+// Export Jobs
+model ExportJob {
+  id          String   @id @default(uuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  userId      String
+  format      String   // "json" | "csv"
+  status      ExportStatus @default(PENDING)
+  downloadUrl String?
+  expiresAt   DateTime?
+  metadata    Json?
+  createdAt   DateTime @default(now())
+  completedAt DateTime?
+
+  @@index([workspaceId])
+  @@index([status])
+}
+
+enum ExportStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+// Workspace API Keys
+model WorkspaceApiKey {
+  id          String   @id @default(uuid())
+  workspaceId String
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  name        String
+  keyHash     String   // Hashed API key
+  scopes      String[] // ["read", "write", "admin"]
+  lastUsedAt DateTime?
+  expiresAt   DateTime?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  createdBy   String
+
+  @@index([workspaceId])
+  @@index([keyHash])
+}
+
+// Workspace Security Settings
+model WorkspaceSecuritySettings {
+  id              String   @id @default(uuid())
+  workspaceId     String   @unique
+  workspace       Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  ipAllowlist     String[] // IP addresses/CIDR blocks
+  ssoProvider     String?  // "okta", "auth0", etc. (ready for future integration)
+  ssoConfig       Json?    // SSO configuration
+  requireMFA      Boolean  @default(false)
+  sessionTimeout  Int?     // Minutes
+  updatedAt       DateTime @updatedAt
+
+  @@index([workspaceId])
+}
+
+// Dead Letter Queue
+model DeadLetterJob {
+  id            String   @id @default(uuid())
+  workflowJobId String?
+  stepId        String?
+  error         String   @db.Text
+  errorType     String   // "retryable" | "fatal"
+  retryCount    Int      @default(0)
+  metadata      Json?
+  createdAt     DateTime @default(now())
+  resolvedAt    DateTime?
+
+  @@index([workflowJobId])
+  @@index([errorType])
+  @@index([resolvedAt])
+}
